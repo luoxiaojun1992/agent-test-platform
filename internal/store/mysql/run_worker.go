@@ -310,8 +310,12 @@ func (store *RunStore) settleTurn(ctx context.Context, runID string, lease run.L
 			if err := enqueueJudge(ctx, tx, runID, settlement.Iteration, settlement.TurnNo); err != nil {
 				return err
 			}
-			if _, err := tx.ExecContext(ctx, `UPDATE test_run SET status = 'EVALUATING', execution_outcome = ?, session_id = ?, final_output = ?, actual_output_sha256 = ?, agent_finished_at = ? WHERE id = ?`,
-				settlement.Outcome, settlement.SessionID, settlement.FinalOutput, settlement.OutputSHA256, nullableTime(settlement.AgentFinishedAt), runID); err != nil {
+			// A completed turn moves the Run to EVALUATING. execution_outcome stays unset here: it
+			// describes the whole Run's final result, not a single turn, so it is only written when
+			// the Run terminates (finish/init-fail/cancel/infra-error). This keeps the status column
+			// the single source of "is the Run finished".
+			if _, err := tx.ExecContext(ctx, `UPDATE test_run SET status = 'EVALUATING', session_id = ?, final_output = ?, actual_output_sha256 = ?, agent_finished_at = ? WHERE id = ?`,
+				settlement.SessionID, settlement.FinalOutput, settlement.OutputSHA256, nullableTime(settlement.AgentFinishedAt), runID); err != nil {
 				return err
 			}
 		} else {
@@ -402,7 +406,10 @@ func (store *RunStore) settleFinish(ctx context.Context, runID string, lease run
 			if err := store.savePipeline(ctx, tx, runID, p); err != nil {
 				return err
 			}
-			if _, err := tx.ExecContext(ctx, `UPDATE test_run SET status = 'COMPLETED', finished_at = UTC_TIMESTAMP(6), environment_cleaned_at = ?, final_score = ?, pass = ? WHERE id = ?`,
+			// The Run is finished: record its final result. A failure already wrote a specific
+			// outcome (TIMEOUT/AGENT_ERROR/INVALID_TEST_DATA/...); otherwise it completed cleanly.
+			if _, err := tx.ExecContext(ctx, `UPDATE test_run SET status = 'COMPLETED', finished_at = UTC_TIMESTAMP(6), environment_cleaned_at = ?, final_score = ?, pass = ?,
+				execution_outcome = COALESCE(NULLIF(execution_outcome, ''), 'COMPLETED') WHERE id = ?`,
 				nullableTime(settlement.CleanedAt), nullableFloat64(&finalScore), pass, runID); err != nil {
 				return err
 			}

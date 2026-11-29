@@ -25,7 +25,6 @@ func (store *RunStore) BeginEvaluation(ctx context.Context, runID string, lease 
 	err := store.inLeaseTx(ctx, runID, lease, func(tx *sql.Tx) error {
 		var (
 			status, caseJSON    string
-			outcome             sql.NullString
 			sessionID           sql.NullString
 			pipelineJSON        []byte
 			turnsTotal          int
@@ -35,7 +34,7 @@ func (store *RunStore) BeginEvaluation(ctx context.Context, runID string, lease 
 			clientID, secretRef sql.NullString
 			tokenURL            sql.NullString
 		)
-		err := tx.QueryRowContext(ctx, `SELECT r.status, r.execution_outcome, r.session_id, r.turns_total, CAST(r.pipeline_json AS CHAR),
+		err := tx.QueryRowContext(ctx, `SELECT r.status, r.session_id, r.turns_total, CAST(r.pipeline_json AS CHAR),
 			COALESCE(t.context_watermark, 0), CAST(tc.content_json AS CHAR),
 			a.chat_endpoint, a.target_bearer_token_ref, a.target_model, a.client_id, a.client_secret_ref, a.token_url
 			FROM test_run r
@@ -43,7 +42,7 @@ func (store *RunStore) BeginEvaluation(ctx context.Context, runID string, lease 
 			JOIN agent a ON a.id = r.agent_id
 			LEFT JOIN test_run_turn t ON t.test_run_id = r.id AND t.iteration = ? AND t.turn_no = ?
 			WHERE r.id = ? FOR UPDATE`, node.Iteration, node.TurnNo, runID).
-			Scan(&status, &outcome, &sessionID, &turnsTotal, &pipelineJSON, &watermark, &caseJSON,
+			Scan(&status, &sessionID, &turnsTotal, &pipelineJSON, &watermark, &caseJSON,
 				&endpoint, &tokenRef, &model, &clientID, &secretRef, &tokenURL)
 		if errors.Is(err, sql.ErrNoRows) {
 			return run.ErrNotFound
@@ -51,7 +50,7 @@ func (store *RunStore) BeginEvaluation(ctx context.Context, runID string, lease 
 		if err != nil {
 			return err
 		}
-		if status != run.StatusEvaluating || !outcome.Valid {
+		if status != run.StatusEvaluating {
 			conflict = true
 			return completeRunLease(ctx, tx, lease)
 		}
@@ -65,7 +64,7 @@ func (store *RunStore) BeginEvaluation(ctx context.Context, runID string, lease 
 		if err != nil {
 			return err
 		}
-		job = run.EvaluationJob{RunID: runID, NodeID: node.NodeID, Iteration: node.Iteration, Outcome: outcome.String,
+		job = run.EvaluationJob{RunID: runID, NodeID: node.NodeID, Iteration: node.Iteration, Outcome: run.OutcomeCompleted,
 			CaseJSON: json.RawMessage(caseJSON), PipelineJSON: json.RawMessage(pipelineJSON),
 			TurnNo: node.TurnNo, TotalTurns: turnsTotal, SessionID: sessionID.String, UntilSequence: watermark,
 			AttemptNo: attemptNo, JudgeAlias: alias,
@@ -335,7 +334,7 @@ func (store *RunStore) Reevaluate(ctx context.Context, sourceID, newID, requestK
 			actual_output_sha256, started_at, agent_finished_at, environment_cleaned_at)
 		SELECT ?, ?, ?, ?, test_case_revision_id, dataset_revision_id, agent_id,
 			(SELECT COALESCE(MAX(x.repetition_no), 0) + 1 FROM test_run x WHERE x.agent_id = s.agent_id AND x.test_case_revision_id = s.test_case_revision_id),
-			'EVALUATING', execution_outcome, input_text, final_output, session_id,
+			'EVALUATING', NULL, input_text, final_output, session_id,
 			?, turns_total,
 			actual_output_sha256, started_at, agent_finished_at, environment_cleaned_at
 		FROM test_run s WHERE s.id = ?`, newID, hex.EncodeToString(rowSum[:]), requestKey, requestSHA256, string(freshJSON), sourceID); err != nil {
