@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strconv"
 	"time"
 	"unicode/utf8"
@@ -251,8 +252,10 @@ func (executor *Executor) runTurn(ctx context.Context, job run.Job, markRunning 
 		defer close(watcherDone)
 		executor.watchCancel(agentCtx, job.RunID, cancelAgent, cancelled)
 	}()
+	slog.Info("run turn chat start", "run_id", job.RunID, "iteration", job.Iteration, "turn", job.TurnNo, "session_id", job.SessionID)
 	result, chatErr := client.Chat(agentCtx, request, func(agent.SessionEvent) error { return nil })
 	agentTimedOut := errors.Is(agentCtx.Err(), context.DeadlineExceeded)
+	slog.Info("run turn chat done", "run_id", job.RunID, "turn", job.TurnNo, "chat_err", chatErr, "status", result.Status, "session_id", result.SessionID)
 	cancelAgent()
 	<-watcherDone
 	if ctx.Err() != nil {
@@ -303,6 +306,7 @@ func (executor *Executor) runTurn(ctx context.Context, job run.Job, markRunning 
 			if err != nil {
 				return run.Settlement{}, retry(fmt.Errorf("read session context watermark: %w", err))
 			}
+			slog.Info("run turn context watermark", "run_id", job.RunID, "turn", job.TurnNo, "watermark", watermark)
 			settlement.ContextWatermark = watermark
 		}
 	}
@@ -313,6 +317,7 @@ func (executor *Executor) runTurn(ctx context.Context, job run.Job, markRunning 
 // context (knowledge document IDs and database table names). Cleanup is best-effort; any error is
 // recorded on the settlement but does not change the already-computed verdict.
 func (executor *Executor) runFinish(ctx context.Context, job run.Job) (run.Settlement, error) {
+	slog.Info("run finish start", "run_id", job.RunID, "iteration", job.Iteration)
 	definition, err := pipeline.Parse(executor.deps.Validator, job.PipelineJSON)
 	if err != nil {
 		return run.Settlement{}, err
@@ -357,6 +362,7 @@ func (executor *Executor) runFinish(ctx context.Context, job run.Job) (run.Settl
 
 	finished := executor.deps.Now().UTC()
 	settlement.CleanedAt = &finished
+	slog.Info("run finish done", "run_id", job.RunID, "iteration", job.Iteration, "error", string(settlement.Error))
 	return settlement, nil
 }
 
