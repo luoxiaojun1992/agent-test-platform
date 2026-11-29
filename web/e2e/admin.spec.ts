@@ -165,14 +165,14 @@ test('admin console: configure, run, evaluate, re-evaluate and benchmark with mo
 
   await expect(page.getByRole('heading', { level: 1, name: '运行详情' })).toBeVisible()
   await expect(page.getByText('Mock response from mock-agent-v1')).toBeVisible()
-  await expect(page.getByText('What is the current status of order O2?')).toBeVisible()
+  await expect(page.getByText('Now cancel order O2 and confirm.')).toBeVisible()
   await expect(page.getByText(/Use the database named `agent_db`/)).toBeVisible()
   await shot(page, 'run-detail-result')
   await page.getByRole('tab', { name: /评测尝试/ }).click()
   const attempts = page.getByRole('table', { name: '评测尝试' })
-  await expect(attempts.getByText('judge-b')).toBeVisible()
-  await expect(attempts.locator('[data-status="COMPLETED"]')).toBeVisible()
-  await expect(attempts.getByText('通过', { exact: true })).toBeVisible()
+  await expect(attempts.getByText('judge-b')).toHaveCount(2)
+  await expect(attempts.locator('[data-status="COMPLETED"]')).toHaveCount(2)
+  await expect(attempts.getByText('通过', { exact: true })).toHaveCount(2)
   await shot(page, 'run-evaluation-attempts')
 
   // Re-evaluation creates a new Run judged by another model and leaves this Run untouched.
@@ -187,11 +187,11 @@ test('admin console: configure, run, evaluate, re-evaluate and benchmark with mo
   await expect(page).not.toHaveURL(originalUrl)
   await expect(page.locator('[data-status="COMPLETED"]').first()).toBeVisible({ timeout: 90_000 })
   await page.getByRole('tab', { name: /评测尝试/ }).click()
-  await expect(page.getByRole('table', { name: '评测尝试' }).getByText('generation-primary')).toBeVisible()
+  await expect(page.getByRole('table', { name: '评测尝试' }).getByText('generation-primary')).toHaveCount(2)
   await shot(page, 'new-run-evaluated')
   await page.goto(originalUrl.replace(/^https?:\/\/[^/]+/, ''))
   await page.getByRole('tab', { name: /评测尝试/ }).click()
-  await expect(page.getByRole('table', { name: '评测尝试' }).locator('tbody tr')).toHaveCount(1)
+  await expect(page.getByRole('table', { name: '评测尝试' }).locator('tbody tr')).toHaveCount(2)
   await shot(page, 'original-run-untouched')
 
   // Benchmark compares Agents on the picked test cases.
