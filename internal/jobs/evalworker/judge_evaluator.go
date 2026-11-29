@@ -110,7 +110,7 @@ func (evaluator *JudgeEvaluator) Evaluate(ctx context.Context, job run.Evaluatio
 	if err != nil {
 		return run.EvaluationResult{}, err
 	}
-	out := run.EvaluationResult{TurnNo: job.TurnNo, Provider: evaluator.model.Provider, Model: evaluator.model.Model, Alias: evaluator.model.Alias,
+	out := run.EvaluationResult{Iteration: job.Iteration, TurnNo: job.TurnNo, Provider: evaluator.model.Provider, Model: evaluator.model.Model, Alias: evaluator.model.Alias,
 		PromptVersion: PromptVersion, ConfigSHA256: hex.EncodeToString(sum[:]), BaseURL: evaluator.model.BaseURL, ConfigJSON: config,
 		RequestJSON: prepared.RequestJSON, ResponseJSON: responseJSON, CriteriaJSON: criteria, FailureCategories: categoriesJSON,
 		LLMScore: verdict.LLMScore, FinalScore: verdict.FinalScore, Pass: verdict.Pass, ProviderRequestID: response.ProviderRequestID}
