@@ -55,7 +55,13 @@ func (store *RunStore) BeginEvaluation(ctx context.Context, runID string, lease 
 			conflict = true
 			return completeRunLease(ctx, tx, lease)
 		}
-		attemptNo, alias, err := startAttempt(ctx, tx, runID, node.Iteration, node.TurnNo)
+		judgeAlias := ""
+		if len(pipelineJSON) > 0 {
+			if p, parseErr := pipeline.Parse(store.validator, pipelineJSON); parseErr == nil {
+				judgeAlias = p.Config.JudgeAlias
+			}
+		}
+		attemptNo, alias, err := startAttempt(ctx, tx, runID, node.Iteration, node.TurnNo, judgeAlias)
 		if err != nil {
 			return err
 		}
@@ -154,7 +160,8 @@ func (store *RunStore) SettleEvaluation(ctx context.Context, runID string, lease
 			p.Context.RoundPassed = false
 		}
 
-		isLastJudge := p.TurnCount() == result.TurnNo
+		_, hasNextJudge := p.Find(pipeline.JudgeNodeID(result.TurnNo + 1))
+		isLastJudge := !hasNextJudge
 		if isLastJudge {
 			// Reached the last judge of the pipeline → its score is this iteration's score,
 			// whether it passed or failed (technical/10 §3.4).
@@ -179,11 +186,9 @@ func (store *RunStore) SettleEvaluation(ctx context.Context, runID string, lease
 				return err
 			}
 		} else {
-			// A passed intermediate judge advances to the next turn.
+			// A passed intermediate judge advances to the next node: a turn (full pipeline) or the
+			// next judge (judge-only re-evaluation pipeline).
 			if err := store.savePipeline(ctx, tx, runID, p); err != nil {
-				return err
-			}
-			if _, err := tx.ExecContext(ctx, `UPDATE test_run SET status = 'RUNNING' WHERE id = ?`, runID); err != nil {
 				return err
 			}
 			passed := result.Pass
@@ -191,7 +196,14 @@ func (store *RunStore) SettleEvaluation(ctx context.Context, runID string, lease
 			if len(next) == 0 {
 				return fmt.Errorf("pipeline judge %q has no outgoing node", pipeline.JudgeNodeID(result.TurnNo))
 			}
-			if err := enqueueNode(ctx, tx, runID, result.Iteration, next[0]); err != nil {
+			nextStatus := run.StatusRunning
+			if run.NodeTypeOf(next[0]) == pipeline.NodeTypeJudge {
+				nextStatus = run.StatusEvaluating
+			}
+			if _, err := tx.ExecContext(ctx, `UPDATE test_run SET status = ? WHERE id = ?`, nextStatus, runID); err != nil {
+				return err
+			}
+			if err := enqueueNextNode(ctx, tx, runID, result.Iteration, next[0]); err != nil {
 				return err
 			}
 		}
@@ -247,17 +259,18 @@ func (store *RunStore) FailEvaluation(ctx context.Context, runID string, lease r
 	return terminal, err
 }
 
-// insertPendingAttempt records the next Evaluation Attempt as PENDING using the active Judge alias.
-func insertPendingAttempt(ctx context.Context, tx *sql.Tx, runID string, iteration, turnNo int) error {
+// insertPendingAttempt records the next Evaluation Attempt as PENDING. A non-empty judgeAlias
+// (a re-evaluation's chosen Judge) takes precedence; otherwise the active Judge alias is used.
+func insertPendingAttempt(ctx context.Context, tx *sql.Tx, runID string, iteration, turnNo int, judgeAlias string) error {
 	_, err := tx.ExecContext(ctx, `INSERT INTO evaluation_attempt (id, test_run_id, attempt_no, status, judge_model_alias, iteration, turn_no)
 		SELECT ?, ?, COALESCE((SELECT MAX(attempt_no) FROM evaluation_attempt WHERE test_run_id = ?), 0) + 1, 'PENDING',
-		COALESCE((SELECT alias_name FROM model_config WHERE model_role = 'judge' AND enabled = TRUE ORDER BY revision_no DESC LIMIT 1), ?), ?, ?`,
-		ulid.Make().String(), runID, runID, run.DefaultJudgeAlias, iteration, turnNo)
+		COALESCE(NULLIF(?, ''), (SELECT alias_name FROM model_config WHERE model_role = 'judge' AND enabled = TRUE ORDER BY revision_no DESC LIMIT 1), ?), ?, ?`,
+		ulid.Make().String(), runID, runID, judgeAlias, run.DefaultJudgeAlias, iteration, turnNo)
 	return err
 }
 
 // startAttempt moves the open attempt to RUNNING, creating it when the Run predates attempt tracking.
-func startAttempt(ctx context.Context, tx *sql.Tx, runID string, iteration, turnNo int) (int, string, error) {
+func startAttempt(ctx context.Context, tx *sql.Tx, runID string, iteration, turnNo int, judgeAlias string) (int, string, error) {
 	find := func() (int, string, error) {
 		var attemptNo int
 		var alias string
@@ -266,7 +279,7 @@ func startAttempt(ctx context.Context, tx *sql.Tx, runID string, iteration, turn
 	}
 	attemptNo, alias, err := find()
 	if errors.Is(err, sql.ErrNoRows) {
-		if err := insertPendingAttempt(ctx, tx, runID, iteration, turnNo); err != nil {
+		if err := insertPendingAttempt(ctx, tx, runID, iteration, turnNo, judgeAlias); err != nil {
 			return 0, "", err
 		}
 		attemptNo, alias, err = find()
@@ -300,13 +313,14 @@ func (store *RunStore) Reevaluate(ctx context.Context, sourceID, newID, requestK
 	if (status != run.StatusCompleted && status != run.StatusEvaluationFailed) || !outcome.Valid {
 		return run.ErrConflict
 	}
-	// Re-derive the pipeline so the new Run starts with a fresh context (iteration 1, empty
-	// iteration_scores/result); only the turn evidence (watermarks, outputs) is copied.
+	// Re-derive a judge-only pipeline so the new Run re-scores the copied turn evidence with the
+	// chosen Judge and never re-runs the turns; the context starts fresh (iteration 1, empty
+	// iteration_scores/result).
 	definition, err := pipeline.Parse(store.validator, pipelineJSON)
 	if err != nil {
 		return err
 	}
-	fresh, err := pipeline.Derive(definition.TurnCount(), definition.Config.Repetitions)
+	fresh, err := pipeline.DeriveReevaluate(definition.TurnCount(), definition.Config.Repetitions, judgeAlias)
 	if err != nil {
 		return err
 	}

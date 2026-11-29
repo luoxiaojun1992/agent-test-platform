@@ -257,3 +257,36 @@ func TestRound2(t *testing.T) {
 		t.Fatalf("Round2 misbehaved")
 	}
 }
+
+func TestDeriveReevaluateBuildsJudgeOnlyPipeline(t *testing.T) {
+	t.Parallel()
+
+	p, err := DeriveReevaluate(2, 1, "generation-primary")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.Config.JudgeAlias != "generation-primary" {
+		t.Fatalf("JudgeAlias = %q, want generation-primary", p.Config.JudgeAlias)
+	}
+	// judge-1, judge-2, finish = 3 nodes; judge-1 → judge-2, judge-2 → finish = 2 edges.
+	if len(p.Nodes) != 3 || len(p.Edges) != 2 {
+		t.Fatalf("nodes=%d edges=%d, want 3 nodes 2 edges", len(p.Nodes), len(p.Edges))
+	}
+	if err := Validate(p); err != nil {
+		t.Fatalf("DeriveReevaluate pipeline failed Validate: %v", err)
+	}
+	if _, ok := p.Find("judge-1"); !ok {
+		t.Fatalf("missing judge-1")
+	}
+	if _, ok := p.Find("judge-2"); !ok {
+		t.Fatalf("missing judge-2")
+	}
+	if _, ok := p.Find("finish"); !ok {
+		t.Fatalf("missing finish")
+	}
+	// Marshal round-trips through the schema.
+	validator := newValidator(t)
+	if _, err := Marshal(validator, p); err != nil {
+		t.Fatalf("Marshal: %v", err)
+	}
+}

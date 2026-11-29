@@ -304,7 +304,7 @@ func (store *RunStore) settleTurn(ctx context.Context, runID string, lease run.L
 			if err := store.savePipeline(ctx, tx, runID, p); err != nil {
 				return err
 			}
-			if err := insertPendingAttempt(ctx, tx, runID, settlement.Iteration, settlement.TurnNo); err != nil {
+			if err := insertPendingAttempt(ctx, tx, runID, settlement.Iteration, settlement.TurnNo, p.Config.JudgeAlias); err != nil {
 				return err
 			}
 			if err := enqueueJudge(ctx, tx, runID, settlement.Iteration, settlement.TurnNo); err != nil {
@@ -447,6 +447,16 @@ func enqueueJudge(ctx context.Context, tx *sql.Tx, runID string, iteration, turn
 		return err
 	}
 	return nil
+}
+
+// enqueueNextNode enqueues a judge node onto the evaluation queue and any other node onto the run
+// queue, so a judge-only pipeline (re-evaluation) advances judge-1 → judge-2 instead of re-running
+// a turn.
+func enqueueNextNode(ctx context.Context, tx *sql.Tx, runID string, iteration int, nodeID string) error {
+	if run.NodeTypeOf(nodeID) == pipeline.NodeTypeJudge {
+		return enqueueJudge(ctx, tx, runID, iteration, run.NodeTurn(nodeID))
+	}
+	return enqueueNode(ctx, tx, runID, iteration, nodeID)
 }
 
 // FailExecution schedules a retry or, when terminal, settles the Run as COMPLETED/INFRA_ERROR.

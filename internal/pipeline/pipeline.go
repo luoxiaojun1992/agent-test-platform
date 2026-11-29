@@ -53,7 +53,8 @@ type Pipeline struct {
 
 // Config is the static, immutable execution configuration of the Run.
 type Config struct {
-	Repetitions int `json:"repetitions"`
+	Repetitions int    `json:"repetitions"`
+	JudgeAlias  string `json:"judge_alias,omitempty"`
 }
 
 // Context is the Run's mutable runtime state, persisted inside pipeline_json. Its teardown handles
@@ -201,6 +202,40 @@ func Derive(turnCount, repetitions int) (Pipeline, error) {
 	return p, nil
 }
 
+// DeriveReevaluate builds a judge-only pipeline for a re-evaluation: it re-scores the already
+// recorded turn evidence with a different Judge and never re-runs the turns or re-provisions the
+// environment, so there are no init/turn nodes. The DAG is judge-1 → judge-2 → … → judge-N → finish,
+// with every judge scoring the copied turn evidence and the last judge's score being the Run's score.
+func DeriveReevaluate(turnCount, repetitions int, judgeAlias string) (Pipeline, error) {
+	if turnCount < 1 || turnCount > MaxTurns {
+		return Pipeline{}, fmt.Errorf("%w: turn count must be 1-%d", ErrInvalid, MaxTurns)
+	}
+	if repetitions < 1 || repetitions > MaxRepetitions {
+		return Pipeline{}, fmt.Errorf("%w: repetitions must be 1-%d", ErrInvalid, MaxRepetitions)
+	}
+	p := Pipeline{
+		SchemaVersion: "1.0",
+		Config:        Config{Repetitions: repetitions, JudgeAlias: judgeAlias},
+		Context: Context{
+			Iteration:            1,
+			RoundPassed:          true,
+			KnowledgeDocumentIDs: []string{},
+			DatabaseTables:       []string{},
+			IterationScores:      []float64{},
+		},
+		Result: []NodeResult{},
+	}
+	for n := 1; n <= turnCount; n++ {
+		p.Nodes = append(p.Nodes, Node{ID: JudgeNodeID(n), Type: NodeTypeJudge, Params: mustParams(n)})
+	}
+	p.Nodes = append(p.Nodes, Node{ID: FinishNodeID, Type: NodeTypeFinish, Params: json.RawMessage(`{}`)})
+	for n := 1; n < turnCount; n++ {
+		p.Edges = append(p.Edges, Edge{From: JudgeNodeID(n), To: JudgeNodeID(n + 1)})
+	}
+	p.Edges = append(p.Edges, Edge{From: JudgeNodeID(turnCount), To: FinishNodeID})
+	return p, nil
+}
+
 func mustParams(turn int) json.RawMessage {
 	data, _ := json.Marshal(TurnParams{Turn: turn})
 	return data
@@ -270,16 +305,35 @@ func Validate(p Pipeline) error {
 			return fmt.Errorf("%w: unregistered node type %q", ErrInvalid, node.Type)
 		}
 	}
-	if initCount != 1 || finishCount != 1 {
-		return fmt.Errorf("%w: pipeline must have exactly one init and one finish node", ErrInvalid)
+	if finishCount != 1 {
+		return fmt.Errorf("%w: pipeline must have exactly one finish node", ErrInvalid)
 	}
-	if len(turnSeen) != len(judgeSeen) || len(turnSeen) == 0 {
-		return fmt.Errorf("%w: pipeline must pair every turn node with a judge node", ErrInvalid)
-	}
-	for turn := range turnSeen {
-		if _, ok := judgeSeen[turn]; !ok {
-			return fmt.Errorf("%w: turn %d has no judge node", ErrInvalid, turn)
+	switch initCount {
+	case 1:
+		// Full pipeline: every turn is paired with a judge.
+		if len(turnSeen) != len(judgeSeen) || len(turnSeen) == 0 {
+			return fmt.Errorf("%w: pipeline must pair every turn node with a judge node", ErrInvalid)
 		}
+		for turn := range turnSeen {
+			if _, ok := judgeSeen[turn]; !ok {
+				return fmt.Errorf("%w: turn %d has no judge node", ErrInvalid, turn)
+			}
+		}
+	case 0:
+		// Judge-only pipeline (re-evaluation): no turn nodes, judges are 1..N consecutive.
+		if len(turnSeen) != 0 {
+			return fmt.Errorf("%w: judge-only pipeline must not have turn nodes", ErrInvalid)
+		}
+		if len(judgeSeen) == 0 {
+			return fmt.Errorf("%w: pipeline must have at least one judge node", ErrInvalid)
+		}
+		for n := 1; n <= len(judgeSeen); n++ {
+			if _, ok := judgeSeen[n]; !ok {
+				return fmt.Errorf("%w: judge-only pipeline nodes must be 1..%d consecutive", ErrInvalid, len(judgeSeen))
+			}
+		}
+	default:
+		return fmt.Errorf("%w: pipeline must have zero or one init node", ErrInvalid)
 	}
 	for _, edge := range p.Edges {
 		if _, ok := ids[edge.From]; !ok {
