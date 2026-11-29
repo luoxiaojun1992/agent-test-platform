@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -98,3 +99,97 @@ func TestMockTargetRejectsWrongModelAndUnreadyKnowledge(t *testing.T) {
 }
 
 const mockRunID = "01K4Z6Y7X8W9V0T1S2R3Q4P5N6"
+
+func TestMockTargetContinuesSessionOverRealTCP(t *testing.T) {
+	t.Parallel()
+
+	validator, _ := contracts.NewValidator()
+	handler, _ := NewServer(Config{BearerToken: "target-secret", ModelID: "mock-agent-v1", IndexDelay: 0}, validator)
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := &http.Server{Handler: handler}
+	go func() { _ = server.Serve(listener) }()
+	defer server.Close()
+
+	client, err := agent.NewSSEClientWithTimeouts("http://"+listener.Addr().String(), "target-secret", http.DefaultClient, validator, agent.TargetTimeouts{
+		MetadataRequest: time.Second, UploadRequest: time.Second, IndexWait: 5 * time.Second, PollInterval: time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	first, err := client.Chat(context.Background(), agent.ChatRequest{
+		SchemaVersion: "1.0", RunID: mockRunID, Model: "mock-agent-v1",
+		Message:              agent.ChatMessage{ID: "msg-turn-1", Role: "user", Content: "turn 1"},
+		Deadline:             time.Now().Add(time.Minute),
+		KnowledgeDocumentIDs: []string{},
+	}, nil)
+	if err != nil {
+		t.Fatalf("turn 1: %v", err)
+	}
+	second, err := client.Chat(context.Background(), agent.ChatRequest{
+		SchemaVersion: "1.0", RunID: mockRunID, Model: "mock-agent-v1",
+		SessionID:            first.SessionID,
+		Message:              agent.ChatMessage{ID: "msg-turn-2", Role: "user", Content: "turn 2"},
+		Deadline:             time.Now().Add(time.Minute),
+		KnowledgeDocumentIDs: []string{},
+	}, nil)
+	if err != nil {
+		t.Fatalf("turn 2: %v", err)
+	}
+	if second.SessionID != first.SessionID {
+		t.Fatalf("turn 2 session %q != turn 1 session %q", second.SessionID, first.SessionID)
+	}
+}
+
+func TestMockTargetContinuesSession(t *testing.T) {
+	t.Parallel()
+
+	validator, _ := contracts.NewValidator()
+	handler, _ := NewServer(Config{BearerToken: "target-secret", ModelID: "mock-agent-v1", IndexDelay: 0}, validator)
+	server := httptest.NewServer(handler)
+	defer server.Close()
+	client, err := agent.NewSSEClientWithTimeouts(server.URL, "target-secret", http.DefaultClient, validator, agent.TargetTimeouts{
+		MetadataRequest: time.Second, UploadRequest: time.Second, IndexWait: 5 * time.Second, PollInterval: time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	first, err := client.Chat(context.Background(), agent.ChatRequest{
+		SchemaVersion: "1.0", RunID: mockRunID, Model: "mock-agent-v1",
+		Message:              agent.ChatMessage{ID: "msg-turn-1", Role: "user", Content: "turn 1"},
+		Deadline:             time.Now().Add(time.Minute),
+		KnowledgeDocumentIDs: []string{},
+	}, nil)
+	if err != nil {
+		t.Fatalf("turn 1: %v", err)
+	}
+	if first.SessionID == "" {
+		t.Fatal("turn 1 must return a session_id")
+	}
+
+	second, err := client.Chat(context.Background(), agent.ChatRequest{
+		SchemaVersion: "1.0", RunID: mockRunID, Model: "mock-agent-v1",
+		SessionID:            first.SessionID,
+		Message:              agent.ChatMessage{ID: "msg-turn-2", Role: "user", Content: "turn 2"},
+		Deadline:             time.Now().Add(time.Minute),
+		KnowledgeDocumentIDs: []string{},
+	}, nil)
+	if err != nil {
+		t.Fatalf("turn 2: %v", err)
+	}
+	if second.SessionID != first.SessionID {
+		t.Fatalf("turn 2 session %q != turn 1 session %q", second.SessionID, first.SessionID)
+	}
+	// The session context accumulates both turns.
+	items, err := client.ListAllSessionContext(context.Background(), first.SessionID, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(items) != 8 {
+		t.Fatalf("context items = %d, want 8", len(items))
+	}
+}
