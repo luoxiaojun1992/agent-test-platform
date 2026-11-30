@@ -31,7 +31,7 @@ function Summary({ data }: { data: AnalyticsOverview }) {
   const scored = runs.filter((day) => day.avg_score !== null)
   const weighted = scored.reduce((sum, day) => sum + (day.avg_score ?? 0) * day.evaluated, 0)
   const scoredRuns = scored.reduce((sum, day) => sum + day.evaluated, 0)
-  const running = data.run_statuses.filter((item) => ['QUEUED', 'PREPARING', 'RUNNING', 'EVALUATING'].includes(item.status)).reduce((sum, item) => sum + item.count, 0)
+  const running = data.run_statuses.filter((item) => ['QUEUED', 'RUNNING'].includes(item.status)).reduce((sum, item) => sum + item.count, 0)
   const assets = Object.fromEntries(data.assets.map((item) => [item.kind, item]))
   return (
     <div className="stat-grid">

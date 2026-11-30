@@ -15,6 +15,9 @@ import (
 	"time"
 
 	"github.com/oklog/ulid/v2"
+
+	"agent-test-platform/contracts"
+	"agent-test-platform/internal/pipeline"
 )
 
 const (
@@ -22,9 +25,10 @@ const (
 
 	QueueName     = "run"
 	AggregateType = "test_run"
-	StageExecute  = "execute"
 
-	maxRepetitions   = 10
+	// MaxRepetitions bounds pipeline.config.repetitions: how many times the whole init→…→finish
+	// sequence runs inside a single Run (technical/10 §3.1). Kept in sync with pipeline.schema.json.
+	MaxRepetitions   = 10
 	maxRunsPerCreate = 1000
 )
 
@@ -41,12 +45,13 @@ var (
 )
 
 // activeStatuses are the Test Run statuses that are not terminal; a Run in one of these still
-// occupies its Agent, so a second concurrent Run for the same Agent must be refused.
-var activeStatuses = map[string]bool{"QUEUED": true, "PREPARING": true, "RUNNING": true, "EVALUATING": true}
+// occupies its Agent, so a second concurrent Run for the same Agent must be refused. The Run-level
+// status only distinguishes "in progress" from "finished"; per-node progress lives in the pipeline.
+var activeStatuses = map[string]bool{"QUEUED": true, "RUNNING": true}
 
 var (
 	ulidPattern  = regexp.MustCompile(`^[0-9A-HJKMNP-TV-Z]{26}$`)
-	runStatuses  = map[string]bool{"QUEUED": true, "PREPARING": true, "RUNNING": true, "EVALUATING": true, "COMPLETED": true, "INVALID_TEST_DATA": true, "EVALUATION_FAILED": true, "CANCELLED": true}
+	runStatuses  = map[string]bool{"QUEUED": true, "RUNNING": true, "COMPLETED": true, "INVALID_TEST_DATA": true, "EVALUATION_FAILED": true, "CANCELLED": true}
 	evalStatuses = map[string]bool{"PENDING": true, "RUNNING": true, "COMPLETED": true, "FAILED": true, "CANCELLED": true}
 	terminal     = map[string]bool{"COMPLETED": true, "INVALID_TEST_DATA": true, "EVALUATION_FAILED": true}
 )
@@ -59,6 +64,8 @@ func invalid(format string, args ...any) error {
 }
 
 // Request is the body of POST /test-runs: the Test Case Revisions to run on one Agent.
+// Repetitions is how many times each case's pipeline repeats internally (pipeline.config.repetitions),
+// not how many independent Runs are created (technical/10 §8).
 type Request struct {
 	AgentID             string   `json:"agent_id"`
 	TestCaseRevisionIDs []string `json:"test_case_revision_ids"`
@@ -74,6 +81,7 @@ type Run struct {
 	DatasetRevisionID  string          `json:"dataset_revision_id"`
 	AgentID            string          `json:"agent_id"`
 	SessionID          string          `json:"session_id"`
+	TurnsTotal         int             `json:"turns_total"`
 	FinalOutput        *string         `json:"final_output"`
 	Error              json.RawMessage `json:"error"`
 	FinalScore         *float64        `json:"final_score"`
@@ -122,13 +130,17 @@ type Case struct {
 	RevisionID        string
 	Lifecycle         string
 	DatasetRevisionID string
-	Prompt            string
+	TurnCount         int
+	FirstPrompt       string
 }
 
 // NewRun is one row to insert.
 type NewRun struct {
-	ID, RowKey, TestCaseRevisionID, DatasetRevisionID, Prompt string
-	Repetition                                                int
+	ID, RowKey, TestCaseRevisionID, DatasetRevisionID string
+	Repetitions                                       int
+	TurnCount                                         int
+	FirstPrompt                                       string
+	PipelineJSON                                      []byte
 }
 
 // Creation is a stored batch of Runs.
@@ -171,7 +183,7 @@ type Store interface {
 	ListEvaluations(ctx context.Context, runID string) ([]Evaluation, error)
 	ListAllEvaluations(ctx context.Context, filter EvalFilter, after *Cursor, limit int) ([]Evaluation, error)
 	JudgeAliasExists(ctx context.Context, alias string) (bool, error)
-	// Reevaluate copies the source Run's execution evidence into a new EVALUATING Run with a PENDING attempt for the alias.
+	// Reevaluate copies the source Run's execution evidence into a new RUNNING Run with a PENDING attempt for the alias.
 	// It returns ErrNotFound for a missing source and ErrConflict when the source has no finished evidence.
 	Reevaluate(ctx context.Context, sourceID, newID, requestKey, requestSHA256, judgeAlias string) error
 	Benchmark(ctx context.Context, testCaseRevisionIDs []string) ([]BenchmarkEntry, error)
@@ -185,16 +197,20 @@ type AgentLocker interface {
 
 // Service manages Test Runs.
 type Service struct {
-	store  Store
-	locker AgentLocker
+	store     Store
+	locker    AgentLocker
+	validator *contracts.Validator
 }
 
 // NewService returns a Service.
-func NewService(store Store) (*Service, error) {
+func NewService(store Store, validator *contracts.Validator) (*Service, error) {
 	if store == nil {
 		return nil, errors.New("run store is required")
 	}
-	return &Service{store: store}, nil
+	if validator == nil {
+		return nil, errors.New("contract validator is required")
+	}
+	return &Service{store: store, validator: validator}, nil
 }
 
 // SetAgentLocker installs an optional per-Agent distributed lock. When set, Create acquires the
@@ -223,10 +239,10 @@ func (service *Service) Create(ctx context.Context, key string, request Request)
 	if request.Repetitions == 0 {
 		request.Repetitions = 1
 	}
-	if request.Repetitions < 1 || request.Repetitions > maxRepetitions {
-		return nil, invalid("repetitions must be from 1 to %d", maxRepetitions)
+	if request.Repetitions < 1 || request.Repetitions > MaxRepetitions {
+		return nil, invalid("repetitions must be from 1 to %d", MaxRepetitions)
 	}
-	if len(request.TestCaseRevisionIDs)*request.Repetitions > maxRunsPerCreate {
+	if len(request.TestCaseRevisionIDs) > maxRunsPerCreate {
 		return nil, invalid("a request may create at most %d Runs", maxRunsPerCreate)
 	}
 	encoded, err := json.Marshal(request)
@@ -279,15 +295,21 @@ func (service *Service) Create(ctx context.Context, key string, request Request)
 	if busy {
 		return nil, ErrAgentBusy
 	}
-	runs := make([]NewRun, 0, len(cases)*request.Repetitions)
+	runs := make([]NewRun, 0, len(cases))
 	ids := make([]string, 0, cap(runs))
 	for _, item := range cases {
-		for repetition := 1; repetition <= request.Repetitions; repetition++ {
-			id := ulid.Make().String()
-			rowSum := sha256.Sum256([]byte(key + "/" + id))
-			runs = append(runs, NewRun{ID: id, RowKey: hex.EncodeToString(rowSum[:]), TestCaseRevisionID: item.RevisionID, DatasetRevisionID: item.DatasetRevisionID, Prompt: item.Prompt, Repetition: repetition})
-			ids = append(ids, id)
+		definition, err := pipeline.Derive(item.TurnCount, request.Repetitions)
+		if err != nil {
+			return nil, fmt.Errorf("derive pipeline for test case %s: %w", item.RevisionID, err)
 		}
+		pipelineJSON, err := pipeline.Marshal(service.validator, definition)
+		if err != nil {
+			return nil, fmt.Errorf("encode pipeline for test case %s: %w", item.RevisionID, err)
+		}
+		id := ulid.Make().String()
+		rowSum := sha256.Sum256([]byte(key + "/" + id))
+		runs = append(runs, NewRun{ID: id, RowKey: hex.EncodeToString(rowSum[:]), TestCaseRevisionID: item.RevisionID, DatasetRevisionID: item.DatasetRevisionID, Repetitions: request.Repetitions, TurnCount: item.TurnCount, FirstPrompt: item.FirstPrompt, PipelineJSON: pipelineJSON})
+		ids = append(ids, id)
 	}
 	err = service.store.InsertRuns(ctx, request.AgentID, key, digest, runs)
 	if err == nil {
@@ -344,7 +366,7 @@ func (service *Service) ToolCalls(ctx context.Context, runID string) ([]ToolCall
 	return service.store.ListToolCalls(ctx, runID)
 }
 
-// Cancel requests cancellation. QUEUED and PREPARING Runs end CANCELLED at once; a RUNNING Run is flagged and the
+// Cancel requests cancellation. A QUEUED Run ends CANCELLED at once; a RUNNING Run is flagged and the
 // Worker stops it and evaluates the cancelled execution. Terminal Runs return ErrConflict; cancelling a CANCELLED Run is a no-op.
 func (service *Service) Cancel(ctx context.Context, runID string) (Run, error) {
 	if _, err := service.Get(ctx, runID); err != nil {
