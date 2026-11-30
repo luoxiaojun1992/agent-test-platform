@@ -104,9 +104,9 @@ func truncateError(err error) string {
 	return message
 }
 
-// BeginExecution loads the inputs for the node a work item executes and moves the Run to PREPARING
-// when it is the first node of iteration 1. A Run that is no longer executable completes the work
-// item and returns run.ErrConflict.
+// BeginExecution loads the inputs for the node a work item executes and moves a QUEUED Run to
+// RUNNING when the init node of iteration 1 starts it. A Run that is no longer executable completes
+// the work item and returns run.ErrConflict.
 func (store *RunStore) BeginExecution(ctx context.Context, runID string, lease run.Lease, node run.NodeRef) (run.Job, error) {
 	var job run.Job
 	conflict := false
@@ -148,17 +148,17 @@ func (store *RunStore) BeginExecution(ctx context.Context, runID string, lease r
 				conflict = true
 				return completeRunLease(ctx, tx, lease)
 			}
-			if _, err := tx.ExecContext(ctx, `UPDATE test_run SET status='PREPARING', started_at=COALESCE(started_at, UTC_TIMESTAMP(6)) WHERE id = ?`, runID); err != nil {
+			if _, err := tx.ExecContext(ctx, `UPDATE test_run SET status='RUNNING', started_at=COALESCE(started_at, UTC_TIMESTAMP(6)) WHERE id = ?`, runID); err != nil {
 				return err
 			}
-		case run.StatusPreparing, run.StatusRunning:
+		case run.StatusRunning:
 			// Continue the pipeline.
 		default:
 			conflict = true
 			return completeRunLease(ctx, tx, lease)
 		}
 		job = run.Job{RunID: runID, NodeID: node.NodeID, NodeType: run.NodeTypeOf(node.NodeID), Iteration: node.Iteration, TurnNo: node.TurnNo,
-			Status: run.StatusPreparing, CancelRequested: cancelAt.Valid,
+			Status: run.StatusRunning, CancelRequested: cancelAt.Valid,
 			CaseJSON: json.RawMessage(caseJSON), PipelineJSON: json.RawMessage(pipelineJSON),
 			SessionID: sessionID.String, DatasetID: datasetID, SchemaSQL: schemaSQL, SeedSQL: seedSQL,
 			Agent: run.AgentSpec{Endpoint: endpoint, TokenRef: tokenRef.String, ClientID: clientID.String, ClientSecretRef: clientSecretRef.String, TokenURL: tokenURL.String, Model: model}}
@@ -177,8 +177,9 @@ func (store *RunStore) BeginExecution(ctx context.Context, runID string, lease r
 	return job, nil
 }
 
-// MarkRunning moves PREPARING to RUNNING, and is a no-op when the Run is already RUNNING (a
-// turn/finish node reuses the RUNNING state set by init). Any other status is a conflict.
+// MarkRunning confirms the Run is still RUNNING under the lease, so the executor may proceed with
+// the Agent call. BeginExecution already moves a queued Run straight to RUNNING; per-node progress
+// is tracked in the pipeline result, so there is no status transition here.
 func (store *RunStore) MarkRunning(ctx context.Context, runID string, lease run.Lease) error {
 	conflict := false
 	err := store.inLeaseTx(ctx, runID, lease, func(tx *sql.Tx) error {
@@ -186,19 +187,11 @@ func (store *RunStore) MarkRunning(ctx context.Context, runID string, lease run.
 		if err := tx.QueryRowContext(ctx, `SELECT status FROM test_run WHERE id = ? FOR UPDATE`, runID).Scan(&status); err != nil {
 			return err
 		}
-		switch status {
-		case run.StatusRunning:
-			// Already running: idempotent no-op.
-			return nil
-		case run.StatusPreparing:
-			if _, err := tx.ExecContext(ctx, `UPDATE test_run SET status='RUNNING' WHERE id = ?`, runID); err != nil {
-				return err
-			}
-			return nil
-		default:
+		if status != run.StatusRunning {
 			conflict = true
 			return completeRunLease(ctx, tx, lease)
 		}
+		return nil
 	})
 	if err != nil {
 		return err
@@ -310,11 +303,10 @@ func (store *RunStore) settleTurn(ctx context.Context, runID string, lease run.L
 			if err := enqueueJudge(ctx, tx, runID, settlement.Iteration, settlement.TurnNo); err != nil {
 				return err
 			}
-			// A completed turn moves the Run to EVALUATING. execution_outcome stays unset here: it
-			// describes the whole Run's final result, not a single turn, so it is only written when
-			// the Run terminates (finish/init-fail/cancel/infra-error). This keeps the status column
-			// the single source of "is the Run finished".
-			if _, err := tx.ExecContext(ctx, `UPDATE test_run SET status = 'EVALUATING', session_id = ?, final_output = ?, actual_output_sha256 = ?, agent_finished_at = ? WHERE id = ?`,
+			// A completed turn stays RUNNING (the Run keeps executing its pipeline); only finish
+			// completes it. execution_outcome stays unset here too: it describes the whole Run's
+			// final result, written only when the Run terminates.
+			if _, err := tx.ExecContext(ctx, `UPDATE test_run SET session_id = ?, final_output = ?, actual_output_sha256 = ?, agent_finished_at = ? WHERE id = ?`,
 				settlement.SessionID, settlement.FinalOutput, settlement.OutputSHA256, nullableTime(settlement.AgentFinishedAt), runID); err != nil {
 				return err
 			}
@@ -488,7 +480,7 @@ func (store *RunStore) FailExecution(ctx context.Context, runID string, lease ru
 			return nil
 		}
 		if _, err := tx.ExecContext(ctx, `UPDATE test_run SET status='COMPLETED', execution_outcome='INFRA_ERROR', error_json=?, finished_at=UTC_TIMESTAMP(6)
-			WHERE id = ? AND status IN ('QUEUED','PREPARING','RUNNING')`, string(failureJSON), runID); err != nil {
+			WHERE id = ? AND status IN ('QUEUED','RUNNING')`, string(failureJSON), runID); err != nil {
 			return err
 		}
 		result, err := tx.ExecContext(ctx, runDeadSQL, string(failureJSON), lease.WorkItemID, lease.Owner, lease.FencingToken)

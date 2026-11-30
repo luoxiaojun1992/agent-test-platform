@@ -172,7 +172,7 @@ func TestRunLifecycleWithMockTargetAndJudgeEndToEnd(t *testing.T) {
 		t.Fatal("run worker", processed, err)
 	}
 	_, body = call("GET", "/api/v1/test-runs/"+runID, "", "")
-	if body["status"] != "EVALUATING" || body["execution_outcome"] != "COMPLETED" {
+	if body["status"] != "RUNNING" || body["execution_outcome"] != nil {
 		t.Fatal("after execution", body)
 	}
 	if out, _ := body["final_output"].(string); !strings.Contains(out, "Mock response from mock-agent-v1") || !strings.Contains(out, "`") {

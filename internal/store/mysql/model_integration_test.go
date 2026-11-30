@@ -15,7 +15,7 @@ import (
 )
 
 // TestModelSelectionReevaluationAndCancelOnMySQL84 exercises the model-selection, re-evaluation and
-// EVALUATING-cancel SQL on a real MySQL 8.4 instance.
+// RUNNING-cancel SQL on a real MySQL 8.4 instance.
 func TestModelSelectionReevaluationAndCancelOnMySQL84(t *testing.T) {
 	dsn := os.Getenv("ATP_TEST_MYSQL_DSN")
 	if dsn == "" {
@@ -109,7 +109,7 @@ func TestModelSelectionReevaluationAndCancelOnMySQL84(t *testing.T) {
 		Scan(&status, &alias, &calls, &items); err != nil {
 		t.Fatal(err)
 	}
-	if status != "EVALUATING" || alias != "judge-b" || calls != 1 || items != 1 {
+	if status != "RUNNING" || alias != "judge-b" || calls != 1 || items != 1 {
 		t.Fatalf("re-evaluation Run: %s %s %d %d", status, alias, calls, items)
 	}
 	var sourceStatus string
@@ -121,7 +121,7 @@ func TestModelSelectionReevaluationAndCancelOnMySQL84(t *testing.T) {
 		t.Fatalf("creation lookup: %v %v", creation, err)
 	}
 	if err := store.Reevaluate(ctx, fresh, "01HZZZZZZZZZZZZZZZZZZZZZZ3", "key-2", "d", "judge-a"); err == nil {
-		t.Fatal("an EVALUATING Run must not be re-evaluated")
+		t.Fatal("a RUNNING Run must not be re-evaluated")
 	}
 
 	cancelled, err := store.Cancel(ctx, fresh)

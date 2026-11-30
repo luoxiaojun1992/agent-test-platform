@@ -36,7 +36,7 @@ func NewSweeper(store SweepStore, secrets Secrets) (*Sweeper, error) {
 	return &Sweeper{store: store, secrets: secrets, now: time.Now}, nil
 }
 
-var activeStatuses = map[string]bool{"QUEUED": true, run.StatusPreparing: true, run.StatusRunning: true}
+var activeStatuses = map[string]bool{"QUEUED": true, run.StatusRunning: true}
 
 // SweepOnce visits every Agent database server once and returns how many databases it dropped. A server that cannot be reached
 // is skipped and reported in the error, so one broken Agent does not stop the others.

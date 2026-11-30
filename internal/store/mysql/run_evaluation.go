@@ -17,7 +17,7 @@ import (
 	"agent-test-platform/internal/run"
 )
 
-// BeginEvaluation loads the evidence of the current turn of an EVALUATING Run. Any other status
+// BeginEvaluation loads the evidence of the current turn of a RUNNING Run. Any other status
 // completes the lease and returns run.ErrConflict.
 func (store *RunStore) BeginEvaluation(ctx context.Context, runID string, lease run.Lease, node run.NodeRef) (run.EvaluationJob, error) {
 	var job run.EvaluationJob
@@ -50,7 +50,7 @@ func (store *RunStore) BeginEvaluation(ctx context.Context, runID string, lease 
 		if err != nil {
 			return err
 		}
-		if status != run.StatusEvaluating {
+		if status != run.StatusRunning {
 			conflict = true
 			return completeRunLease(ctx, tx, lease)
 		}
@@ -116,7 +116,7 @@ func (store *RunStore) SettleEvaluation(ctx context.Context, runID string, lease
 		if err := tx.QueryRowContext(ctx, `SELECT status FROM test_run WHERE id = ? FOR UPDATE`, runID).Scan(&status); err != nil {
 			return err
 		}
-		if status != run.StatusEvaluating {
+		if status != run.StatusRunning {
 			conflict = true
 			return completeRunLease(ctx, tx, lease)
 		}
@@ -195,13 +195,7 @@ func (store *RunStore) SettleEvaluation(ctx context.Context, runID string, lease
 			if len(next) == 0 {
 				return fmt.Errorf("pipeline judge %q has no outgoing node", pipeline.JudgeNodeID(result.TurnNo))
 			}
-			nextStatus := run.StatusRunning
-			if run.NodeTypeOf(next[0]) == pipeline.NodeTypeJudge {
-				nextStatus = run.StatusEvaluating
-			}
-			if _, err := tx.ExecContext(ctx, `UPDATE test_run SET status = ? WHERE id = ?`, nextStatus, runID); err != nil {
-				return err
-			}
+			// The Run keeps running through the next node (turn or judge); only finish completes it.
 			if err := enqueueNextNode(ctx, tx, runID, result.Iteration, next[0]); err != nil {
 				return err
 			}
@@ -241,7 +235,7 @@ func (store *RunStore) FailEvaluation(ctx context.Context, runID string, lease r
 		if !terminal {
 			result, err = tx.ExecContext(ctx, runRetrySQL, backoff.Microseconds(), string(failureJSON), lease.WorkItemID, lease.Owner, lease.FencingToken)
 		} else {
-			if _, err = tx.ExecContext(ctx, `UPDATE test_run SET status='EVALUATION_FAILED', error_json=?, finished_at=UTC_TIMESTAMP(6) WHERE id = ? AND status = 'EVALUATING'`,
+			if _, err = tx.ExecContext(ctx, `UPDATE test_run SET status='EVALUATION_FAILED', error_json=?, finished_at=UTC_TIMESTAMP(6) WHERE id = ? AND status = 'RUNNING'`,
 				string(failureJSON), runID); err != nil {
 				return err
 			}
@@ -292,7 +286,7 @@ func startAttempt(ctx context.Context, tx *sql.Tx, runID string, iteration, turn
 	return attemptNo, alias, nil
 }
 
-// Reevaluate copies the evidence of a finished Run into a new EVALUATING Run, resetting its turns
+// Reevaluate copies the evidence of a finished Run into a new RUNNING Run, resetting its turns
 // to re-judge from the first turn with the chosen Judge alias.
 func (store *RunStore) Reevaluate(ctx context.Context, sourceID, newID, requestKey, requestSHA256, judgeAlias string) error {
 	tx, err := store.database.BeginTx(ctx, nil)
@@ -334,7 +328,7 @@ func (store *RunStore) Reevaluate(ctx context.Context, sourceID, newID, requestK
 			actual_output_sha256, started_at, agent_finished_at, environment_cleaned_at)
 		SELECT ?, ?, ?, ?, test_case_revision_id, dataset_revision_id, agent_id,
 			(SELECT COALESCE(MAX(x.repetition_no), 0) + 1 FROM test_run x WHERE x.agent_id = s.agent_id AND x.test_case_revision_id = s.test_case_revision_id),
-			'EVALUATING', NULL, input_text, final_output, session_id,
+			'RUNNING', NULL, input_text, final_output, session_id,
 			?, turns_total,
 			actual_output_sha256, started_at, agent_finished_at, environment_cleaned_at
 		FROM test_run s WHERE s.id = ?`, newID, hex.EncodeToString(rowSum[:]), requestKey, requestSHA256, string(freshJSON), sourceID); err != nil {
@@ -372,6 +366,33 @@ func (store *RunStore) Reevaluate(ctx context.Context, sourceID, newID, requestK
 		if _, err := tx.ExecContext(ctx, `INSERT INTO test_run_turn (id, test_run_id, iteration, turn_no, prompt, status, final_output, output_sha256, context_watermark) VALUES (?, ?, ?, ?, ?, 'PENDING', ?, ?, ?)`,
 			ulid.Make().String(), newID, item.iteration, item.turnNo, item.prompt, item.finalOutput, item.outputSHA256, item.contextWatermark); err != nil {
 			return fmt.Errorf("copy turn: %w", err)
+		}
+	}
+	// Copy the source's Tool call records so the re-evaluating Judge sees the same evidence.
+	callRows, err := tx.QueryContext(ctx, `SELECT id FROM tool_call_record WHERE test_run_id = ? ORDER BY sequence_no`, sourceID)
+	if err != nil {
+		return fmt.Errorf("list tool calls: %w", err)
+	}
+	var callIDs []string
+	for callRows.Next() {
+		var id string
+		if err := callRows.Scan(&id); err != nil {
+			callRows.Close()
+			return err
+		}
+		callIDs = append(callIDs, id)
+	}
+	callRows.Close()
+	if err := callRows.Err(); err != nil {
+		return err
+	}
+	for _, callID := range callIDs {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO tool_call_record (id, test_run_id, sequence_no, call_id, parent_call_id, tool_name, arguments_json, arguments_sha256,
+				result_json, result_sha256, error_json, error_sha256, status, trace_source, truncated, original_bytes, duration_ms, started_at)
+			SELECT ?, ?, sequence_no, call_id, parent_call_id, tool_name, arguments_json, arguments_sha256,
+				result_json, result_sha256, error_json, error_sha256, status, trace_source, truncated, original_bytes, duration_ms, started_at
+			FROM tool_call_record WHERE id = ?`, ulid.Make().String(), newID, callID); err != nil {
+			return fmt.Errorf("copy tool call: %w", err)
 		}
 	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO evaluation_attempt (id, test_run_id, attempt_no, status, judge_model_alias, iteration, turn_no) VALUES (?, ?, 1, 'PENDING', ?, 1, 1)`,

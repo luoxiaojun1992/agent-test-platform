@@ -6,7 +6,7 @@ import { Alert, Badge, Card, DataTable, LoadMore, Mono, Notice, PageHeader, Pass
 import { formatDate, shortID } from '../utils'
 
 
-const statuses = ['QUEUED', 'PREPARING', 'RUNNING', 'EVALUATING', 'COMPLETED', 'INVALID_TEST_DATA', 'EVALUATION_FAILED', 'CANCELLED']
+const statuses = ['QUEUED', 'RUNNING', 'COMPLETED', 'INVALID_TEST_DATA', 'EVALUATION_FAILED', 'CANCELLED']
 
 export function RunsPage({ token }: { token: string }) {
   const navigate = useNavigate()

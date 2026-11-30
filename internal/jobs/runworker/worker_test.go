@@ -63,7 +63,7 @@ func (e fakeExecutor) Execute(ctx context.Context, _ run.Job, markRunning func(c
 			return run.Settlement{}, err
 		}
 	}
-	return run.Settlement{Status: run.StatusEvaluating, Outcome: "EXECUTED"}, e.err
+	return run.Settlement{Status: run.StatusRunning, Outcome: "EXECUTED"}, e.err
 }
 
 func validItem() mysqlqueue.Item {
@@ -113,7 +113,7 @@ func TestProcessNextSettlesRun(t *testing.T) {
 	if processed, err := w.ProcessNext(context.Background()); !processed || err != nil {
 		t.Fatal(processed, err)
 	}
-	if !store.running || store.settled == nil || store.settled.Status != run.StatusEvaluating {
+	if !store.running || store.settled == nil || store.settled.Status != run.StatusRunning {
 		t.Fatalf("running=%v settled=%+v", store.running, store.settled)
 	}
 }

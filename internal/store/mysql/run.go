@@ -124,7 +124,7 @@ func (store *RunStore) AgentInfo(ctx context.Context, id string) (bool, bool, er
 
 func (store *RunStore) AgentHasActiveRun(ctx context.Context, agentID string) (bool, error) {
 	var found int
-	err := store.database.QueryRowContext(ctx, `SELECT 1 FROM test_run WHERE agent_id = ? AND status IN ('QUEUED','PREPARING','RUNNING','EVALUATING') LIMIT 1`, agentID).Scan(&found)
+	err := store.database.QueryRowContext(ctx, `SELECT 1 FROM test_run WHERE agent_id = ? AND status IN ('QUEUED','RUNNING') LIMIT 1`, agentID).Scan(&found)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
@@ -288,7 +288,7 @@ func (store *RunStore) Cancel(ctx context.Context, id string) (run.Run, error) {
 		return run.Run{}, fmt.Errorf("lock Test Run: %w", err)
 	}
 	switch status {
-	case "QUEUED", "PREPARING":
+	case "QUEUED":
 		if _, err := tx.ExecContext(ctx,
 			`UPDATE test_run SET status = 'CANCELLED', execution_outcome = 'CANCELLED', cancel_requested_at = UTC_TIMESTAMP(6), finished_at = UTC_TIMESTAMP(6) WHERE id = ?`, id); err != nil {
 			return run.Run{}, fmt.Errorf("cancel Test Run: %w", err)
@@ -299,20 +299,18 @@ WHERE queue_name = ? AND aggregate_type = ? AND aggregate_id = ? AND status = 'R
 			return run.Run{}, fmt.Errorf("retire queue item: %w", err)
 		}
 	case "RUNNING":
+		// Flag cancellation so an in-flight turn notices it; cancel any in-flight judge attempt;
+		// retire queued-but-unstarted items on both queues.
 		if _, err := tx.ExecContext(ctx, `UPDATE test_run SET cancel_requested_at = COALESCE(cancel_requested_at, UTC_TIMESTAMP(6)) WHERE id = ?`, id); err != nil {
 			return run.Run{}, fmt.Errorf("flag Test Run cancellation: %w", err)
-		}
-	case run.StatusEvaluating:
-		if _, err := tx.ExecContext(ctx, `UPDATE test_run SET status = 'CANCELLED', cancel_requested_at = COALESCE(cancel_requested_at, UTC_TIMESTAMP(6)) WHERE id = ?`, id); err != nil {
-			return run.Run{}, fmt.Errorf("cancel evaluating Test Run: %w", err)
 		}
 		if _, err := tx.ExecContext(ctx, `UPDATE evaluation_attempt SET status = 'CANCELLED', finished_at = UTC_TIMESTAMP(6) WHERE test_run_id = ? AND status IN ('PENDING','RUNNING')`, id); err != nil {
 			return run.Run{}, fmt.Errorf("cancel evaluation attempt: %w", err)
 		}
 		if _, err := tx.ExecContext(ctx,
 			`UPDATE work_item SET status = 'DONE', lease_owner = NULL, lease_until = NULL
-WHERE queue_name = ? AND aggregate_type = ? AND aggregate_id = ? AND status = 'READY'`, run.QueueEvaluation, run.AggregateType, id); err != nil {
-			return run.Run{}, fmt.Errorf("retire evaluation item: %w", err)
+WHERE queue_name IN (?, ?) AND aggregate_type = ? AND aggregate_id = ? AND status = 'READY'`, run.QueueName, run.QueueEvaluation, run.AggregateType, id); err != nil {
+			return run.Run{}, fmt.Errorf("retire queue items: %w", err)
 		}
 	case "CANCELLED":
 	default:

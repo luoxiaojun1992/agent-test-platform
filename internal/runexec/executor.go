@@ -270,7 +270,7 @@ func (executor *Executor) runTurn(ctx context.Context, job run.Job, markRunning 
 	default:
 	}
 
-	settlement := run.Settlement{NodeType: pipeline.NodeTypeTurn, Iteration: job.Iteration, TurnNo: job.TurnNo, Status: run.StatusEvaluating, AgentFinishedAt: &finished}
+	settlement := run.Settlement{NodeType: pipeline.NodeTypeTurn, Iteration: job.Iteration, TurnNo: job.TurnNo, Status: run.StatusRunning, AgentFinishedAt: &finished}
 	switch {
 	case wasCancelled:
 		settlement.Outcome = run.OutcomeCancelled

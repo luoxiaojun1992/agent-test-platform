@@ -15,9 +15,7 @@ const (
 	OutcomeTimeout       = "TIMEOUT"
 	OutcomeCompleted     = "COMPLETED"
 	OutcomeCancelled     = "CANCELLED"
-	StatusPreparing      = "PREPARING"
 	StatusRunning        = "RUNNING"
-	StatusEvaluating     = "EVALUATING"
 	StatusCompleted      = "COMPLETED"
 	StatusCancelled      = "CANCELLED"
 	MaxFinalOutputLength = 16000

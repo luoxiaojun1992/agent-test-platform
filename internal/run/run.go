@@ -45,12 +45,13 @@ var (
 )
 
 // activeStatuses are the Test Run statuses that are not terminal; a Run in one of these still
-// occupies its Agent, so a second concurrent Run for the same Agent must be refused.
-var activeStatuses = map[string]bool{"QUEUED": true, "PREPARING": true, "RUNNING": true, "EVALUATING": true}
+// occupies its Agent, so a second concurrent Run for the same Agent must be refused. The Run-level
+// status only distinguishes "in progress" from "finished"; per-node progress lives in the pipeline.
+var activeStatuses = map[string]bool{"QUEUED": true, "RUNNING": true}
 
 var (
 	ulidPattern  = regexp.MustCompile(`^[0-9A-HJKMNP-TV-Z]{26}$`)
-	runStatuses  = map[string]bool{"QUEUED": true, "PREPARING": true, "RUNNING": true, "EVALUATING": true, "COMPLETED": true, "INVALID_TEST_DATA": true, "EVALUATION_FAILED": true, "CANCELLED": true}
+	runStatuses  = map[string]bool{"QUEUED": true, "RUNNING": true, "COMPLETED": true, "INVALID_TEST_DATA": true, "EVALUATION_FAILED": true, "CANCELLED": true}
 	evalStatuses = map[string]bool{"PENDING": true, "RUNNING": true, "COMPLETED": true, "FAILED": true, "CANCELLED": true}
 	terminal     = map[string]bool{"COMPLETED": true, "INVALID_TEST_DATA": true, "EVALUATION_FAILED": true}
 )
@@ -182,7 +183,7 @@ type Store interface {
 	ListEvaluations(ctx context.Context, runID string) ([]Evaluation, error)
 	ListAllEvaluations(ctx context.Context, filter EvalFilter, after *Cursor, limit int) ([]Evaluation, error)
 	JudgeAliasExists(ctx context.Context, alias string) (bool, error)
-	// Reevaluate copies the source Run's execution evidence into a new EVALUATING Run with a PENDING attempt for the alias.
+	// Reevaluate copies the source Run's execution evidence into a new RUNNING Run with a PENDING attempt for the alias.
 	// It returns ErrNotFound for a missing source and ErrConflict when the source has no finished evidence.
 	Reevaluate(ctx context.Context, sourceID, newID, requestKey, requestSHA256, judgeAlias string) error
 	Benchmark(ctx context.Context, testCaseRevisionIDs []string) ([]BenchmarkEntry, error)
@@ -365,7 +366,7 @@ func (service *Service) ToolCalls(ctx context.Context, runID string) ([]ToolCall
 	return service.store.ListToolCalls(ctx, runID)
 }
 
-// Cancel requests cancellation. QUEUED and PREPARING Runs end CANCELLED at once; a RUNNING Run is flagged and the
+// Cancel requests cancellation. A QUEUED Run ends CANCELLED at once; a RUNNING Run is flagged and the
 // Worker stops it and evaluates the cancelled execution. Terminal Runs return ErrConflict; cancelling a CANCELLED Run is a no-op.
 func (service *Service) Cancel(ctx context.Context, runID string) (Run, error) {
 	if _, err := service.Get(ctx, runID); err != nil {

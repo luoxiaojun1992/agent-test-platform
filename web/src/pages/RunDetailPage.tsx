@@ -5,7 +5,7 @@ import { cancelRun, getRun, listModels, listRunEvaluations, listToolCalls, reeva
 import { Alert, Badge, Card, DataTable, Descriptions, JsonView, Modal, Mono, PageHeader, PassTag, Score, Tabs } from '../admin'
 import { formatDate } from '../utils'
 
-const cancellable = new Set(['QUEUED', 'PREPARING', 'RUNNING', 'EVALUATING'])
+const cancellable = new Set(['QUEUED', 'RUNNING'])
 const reevaluable = new Set(['COMPLETED', 'EVALUATION_FAILED'])
 
 export function RunDetailPage({ token }: { token: string }) {
